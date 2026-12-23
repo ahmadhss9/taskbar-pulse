@@ -1,0 +1,10 @@
+mod app_logo;
+mod config;
+mod icons;
+mod media;
+pub(crate) mod settings;
+mod surface;
+pub(crate) mod taskbar;
+mod tooltip;
+mod volume;
+mod widget;
