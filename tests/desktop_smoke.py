@@ -51,6 +51,8 @@ user32.GetWindowThreadProcessId.argtypes = [
 ]
 user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
 user32.FindWindowW.restype = wintypes.HWND
+user32.FindWindowExW.argtypes = [wintypes.HWND, wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR]
+user32.FindWindowExW.restype = wintypes.HWND
 user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
 user32.IsWindowVisible.argtypes = [wintypes.HWND]
 user32.PostMessageW.argtypes = [
@@ -78,7 +80,10 @@ def visible_windows(pid):
 
 
 def bounds(pid, name):
-    hwnd = visible_windows(pid).get(name)
+    return window_bounds(visible_windows(pid).get(name))
+
+
+def window_bounds(hwnd):
     rect = wintypes.RECT()
     if hwnd and user32.GetWindowRect(hwnd, ctypes.byref(rect)):
         return rect.left, rect.top, rect.right, rect.bottom
@@ -99,7 +104,7 @@ def close_window(hwnd):
     user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
 
 
-def exercise_settings(pid, command):
+def exercise_settings(pid, command, bar):
     command("--settings")
     shared = wait_for(
         lambda: visible_windows(pid).get(CLASS_PREFIX + "Settings"),
@@ -121,15 +126,21 @@ def exercise_settings(pid, command):
         lambda: visible_windows(pid).get("NetSpeed.Statistics"),
         "NetSpeed Statistics did not open",
     )
+    if bar[3] - bar[1] > bar[2] - bar[0]:
+        panel = window_bounds(statistics)
+        assert panel[0] >= bar[2] or panel[2] <= bar[0], "Statistics overlaps the side taskbar"
     close_window(statistics)
     print("Combined Settings, both feature settings, and statistics opened.")
 
 
-def exercise_playback(pid, temporary):
+def exercise_playback(pid, temporary, bar, task_buttons):
     network = CLASS_PREFIX + "NetworkWidget"
     media = CLASS_PREFIX + "MediaWidget"
     idle = wait_for(lambda: bounds(pid, network), "The NetSpeed widget did not appear")
     assert not bounds(pid, media), "Pause other media before running this test"
+    vertical = bar[3] - bar[1] > bar[2] - bar[0]
+    if vertical:
+        assert idle[2] - idle[0] == idle[3] - idle[1], "The side NetSpeed tile is not square"
 
     player_script = temporary / "play.ps1"
     player_script.write_text(SILENT_PLAYER, encoding="utf-8")
@@ -149,8 +160,20 @@ def exercise_playback(pid, temporary):
         )
         compact = bounds(pid, network)
         assert compact is not None, "NetSpeed did not remain visible during playback"
-        assert compact[2] - compact[0] < idle[2] - idle[0], "NetSpeed did not shrink"
-        assert 0 <= playing[0] - compact[2] <= 20, "Media controls are not beside NetSpeed"
+        if vertical:
+            assert compact[3] - compact[1] == idle[3] - idle[1], "The square tile changed size"
+            assert 0 <= playing[1] - compact[3] <= 20, "The player is not below the tile"
+            assert playing[3] - playing[1] > playing[2] - playing[0], "The player is not vertical"
+            if task_buttons:
+                assert playing[3] <= task_buttons[1] or compact[1] >= task_buttons[3], (
+                    "The vertical widgets cover pinned or running app buttons"
+                )
+        else:
+            assert compact[2] - compact[0] < idle[2] - idle[0], "NetSpeed did not shrink"
+            assert 0 <= playing[0] - compact[2] <= 20, "Media controls are not beside NetSpeed"
+        for widget in (compact, playing):
+            assert bar[0] <= widget[0] < widget[2] <= bar[2], "Widget is outside the taskbar width"
+            assert bar[1] <= widget[1] < widget[3] <= bar[3], "Widget is outside the taskbar height"
         (temporary / "pause").touch()
         wait_for(
             lambda: not bounds(pid, media) and bounds(pid, network) == idle,
@@ -158,7 +181,10 @@ def exercise_playback(pid, temporary):
         )
         (temporary / "done").touch()
         assert player.wait(timeout=8) == 0, "The silent test player did not exit cleanly"
-        print("Playback compacted NetSpeed and pausing restored its full width.")
+        if vertical:
+            print("Playback showed the stacked player and pausing restored the standalone tile.")
+        else:
+            print("Playback compacted NetSpeed and pausing restored its full width.")
     finally:
         if player.poll() is None:
             player.terminate()
@@ -167,7 +193,11 @@ def exercise_playback(pid, temporary):
 
 def main():
     assert EXE.is_file(), "Build the release executable before running this test"
-    assert user32.FindWindowW("Shell_TrayWnd", None), "The Explorer taskbar is unavailable"
+    taskbar = user32.FindWindowW("Shell_TrayWnd", None)
+    bar = window_bounds(taskbar)
+    assert bar, "The Explorer taskbar is unavailable"
+    tasks = user32.FindWindowExW(taskbar, None, "ReBarWindow32", None)
+    task_buttons = window_bounds(tasks) if tasks and user32.IsWindowVisible(tasks) else None
     assert not user32.FindWindowW(CLASS_PREFIX + "Controller", None), (
         "Exit Taskbar Pulse before running this test"
     )
@@ -192,8 +222,8 @@ def main():
                 lambda: user32.FindWindowW(CLASS_PREFIX + "Controller", None),
                 "Taskbar Pulse did not start",
             )
-            exercise_settings(app.pid, command)
-            exercise_playback(app.pid, temporary)
+            exercise_settings(app.pid, command, bar)
+            exercise_playback(app.pid, temporary, bar, task_buttons)
             command("--exit")
             assert app.wait(timeout=10) == 0, "Taskbar Pulse did not exit cleanly"
             print("Taskbar Pulse shut down cleanly.")

@@ -240,14 +240,32 @@ unsafe fn layout(panel: HWND, anchor: HWND, reveal: bool) {
             top: work.bottom,
             bottom: work.bottom,
         });
-        let x =
-            (rect.left + (rect.right - rect.left - width) / 2).clamp(work.left, work.right - width);
-        let above = rect.top - scale(8) - height;
-        let y = if above >= work.top {
-            above
+        let bar = taskbar::rect(GetWindow(anchor, GW_OWNER));
+        let side = bar.filter(|bar| {
+            crate::taskbar_axis::Axis::of(*bar) == crate::taskbar_axis::Axis::Vertical
+        });
+        let gap = scale(8);
+        let (x, y) = if let Some(bar) = side {
+            let left = bar.left + bar.right < info.rcMonitor.left + info.rcMonitor.right;
+            let x = if left {
+                bar.right + gap
+            } else {
+                bar.left - gap - width
+            };
+            (x, rect.top + (rect.bottom - rect.top - height) / 2)
         } else {
-            rect.bottom + scale(8)
+            let x = rect.left + (rect.right - rect.left - width) / 2;
+            let above = rect.top - gap - height;
+            (
+                x,
+                if above >= work.top {
+                    above
+                } else {
+                    rect.bottom + gap
+                },
+            )
         };
+        let x = x.clamp(work.left, work.right - width);
         let y = y.clamp(work.top, work.bottom - height);
         let resized = taskbar::rect(panel)
             .is_none_or(|old| old.right - old.left != width || old.bottom - old.top != height);

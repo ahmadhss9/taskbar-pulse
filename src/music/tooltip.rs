@@ -97,10 +97,19 @@ pub fn show(owner: HWND, cursor: POINT, label: &str) {
         ) != 0
         {
             let screen = monitor.rcMonitor;
-            x = x.clamp(screen.left, (screen.right - width).max(screen.left));
-            if y < screen.top {
+            if taskbar::axis() == crate::taskbar_axis::Axis::Vertical {
+                let left = bounds.left + bounds.right < screen.left + screen.right;
+                x = if left {
+                    bounds.right + gap
+                } else {
+                    bounds.left - width - gap
+                };
+                y = cursor.y - height / 2;
+            } else if y < screen.top {
                 y = bounds.bottom + gap;
             }
+            x = x.clamp(screen.left, (screen.right - width).max(screen.left));
+            y = y.clamp(screen.top, (screen.bottom - height).max(screen.top));
         }
         let visible = IsWindowVisible(window) != 0;
         if changed {

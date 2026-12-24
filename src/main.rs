@@ -3,6 +3,7 @@
 mod music;
 mod net;
 mod shared_settings;
+mod taskbar_axis;
 
 use net::taskbar;
 use std::ptr::null_mut;

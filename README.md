@@ -10,8 +10,11 @@ Close any running standalone NetSpeed and Taskbar Music widgets before launching
 
 ## Use the widget
 
+- **Top or bottom taskbar** — Pulse uses the horizontal layout.
+- **Left or right taskbar** — Pulse shows an icon-sized NetSpeed tile and places the player below it during playback. Drag down the vertical timeline to seek forward. Click NetSpeed for the full statistics and graph. Use Windows taskbar settings to change edges when your Windows build offers that option.
+
 - **Nothing playing** — NetSpeed displays download and upload rates, latency, and the traffic graph at its configured width.
-- **Playing** — NetSpeed uses 80% of its configured width and media controls appear beside it. Media controls work with players that expose a Windows media session. If the taskbar does not have room for both sections, NetSpeed can stay visible on its own.
+- **Playing** — On a horizontal taskbar, NetSpeed uses 80% of its configured width and media controls appear beside it. Media controls work with players that expose a Windows media session. If the taskbar does not have room for both sections, NetSpeed can stay visible on its own.
 - Click NetSpeed for session statistics. Use the media controls to switch tracks, pause, seek, or choose a source. Scroll over the speaker to change system output volume. Resume from the player or keyboard media keys after the controls hide.
 - Drag either section to reposition the group. Right-click either section for **Combined Settings**, individual **NetSpeed Settings** and **Media Settings**, or **Exit**.
 - In **Combined Settings**, open either feature's settings, toggle sign-in startup, or reset the group position.
@@ -40,7 +43,7 @@ cargo build --locked --release
 
 The standalone executable is `target\x86_64-pc-windows-msvc\release\taskbar-pulse.exe`. The installer is written to `dist`. Pass `-Compiler` to the installer script if Inno Setup is installed in a custom location.
 
-Run the desktop smoke test from the repository root with Python 3 and Windows PowerShell 5 on a desktop with a visible horizontal Explorer taskbar. Exit Taskbar Pulse and pause other media first. The test uses isolated settings and silent local audio.
+Run the desktop smoke test from the repository root with Python 3 and Windows PowerShell 5 on a desktop with a visible Explorer taskbar. Exit Taskbar Pulse and pause other media first. The test uses isolated settings and silent local audio.
 
 ~~~powershell
 python .\tests\desktop_smoke.py

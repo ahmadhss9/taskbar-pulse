@@ -1,3 +1,4 @@
+use crate::taskbar_axis::Axis;
 use std::{
     cell::RefCell,
     collections::HashMap,
@@ -47,7 +48,7 @@ thread_local! {
     static PROBE: RefCell<Option<Probe>> = const { RefCell::new(None) };
 }
 
-pub fn tray_left(bar: HWND, rect: RECT) -> Option<i32> {
+pub fn tray_edge(bar: HWND, rect: RECT) -> Option<i32> {
     let id = bar as usize;
     let bounds = Bounds(rect.left, rect.top, rect.right, rect.bottom);
     PROBE.with_borrow_mut(|state| {
@@ -75,6 +76,21 @@ pub fn tray_left(bar: HWND, rect: RECT) -> Option<i32> {
         }
         cached.and_then(|value| value.edge)
     })
+}
+
+pub fn leading_edge(axis: Axis, bar: RECT, item: RECT) -> Option<i32> {
+    let (start, end) = axis.span(bar);
+    let (leading, trailing) = axis.span(item);
+    let (bar_cross_start, bar_cross_end) = axis.across(bar);
+    let (cross_start, cross_end) = axis.across(item);
+    (leading > start
+        && leading < end
+        && trailing > leading
+        && trailing <= end + 2
+        && cross_start >= bar_cross_start - 2
+        && cross_end <= bar_cross_end + 2
+        && cross_end > cross_start)
+        .then_some(leading)
 }
 
 impl Probe {
@@ -131,6 +147,13 @@ unsafe fn query(uia: &IUIAutomation, bar: usize, bounds: Bounds) -> Option<i32> 
             .FindAllBuildCache(TreeScope_Descendants, &condition, &cache)
             .ok()?;
         let Bounds(left, top, right, bottom) = bounds;
+        let bar_rect = RECT {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        let axis = Axis::of(bar_rect);
         (0..items.Length().ok()?)
             .filter_map(|i| {
                 let element = items.GetElement(i).ok()?;
@@ -142,17 +165,17 @@ unsafe fn query(uia: &IUIAutomation, bar: usize, bounds: Bounds) -> Option<i32> 
                     return None;
                 }
                 let rect = element.CachedBoundingRectangle().ok()?;
-                (rect.left > left
-                    && rect.right <= right + 2
-                    && rect.right > rect.left
-                    && rect.top >= top - 2
-                    && rect.bottom <= bottom + 2
-                    && rect.bottom > rect.top)
-                    .then_some(rect.left)
+                let item = RECT {
+                    left: rect.left,
+                    top: rect.top,
+                    right: rect.right,
+                    bottom: rect.bottom,
+                };
+                leading_edge(axis, bar_rect, item)
             })
             .min()
     };
-    let mut left = edge(bar);
+    let mut leading = edge(bar);
     let mut island = null_mut();
     loop {
         island = unsafe {
@@ -167,8 +190,24 @@ unsafe fn query(uia: &IUIAutomation, bar: usize, bounds: Bounds) -> Option<i32> 
             break;
         }
         if let Some(edge) = edge(island as usize) {
-            left = Some(left.map_or(edge, |prior| prior.min(edge)));
+            leading = Some(leading.map_or(edge, |prior| prior.min(edge)));
         }
     }
-    left
+    leading
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn side_notification_bounds_use_the_top_edge() {
+        for x in [0, 1392] {
+            let bar = Axis::Vertical.rect(0, x, 900, 48);
+            let clock = Axis::Vertical.rect(848, x + 5, 42, 38);
+            let outside = Axis::Vertical.rect(848, x + 50, 42, 38);
+            assert_eq!(leading_edge(Axis::Vertical, bar, clock), Some(848));
+            assert_eq!(leading_edge(Axis::Vertical, bar, outside), None);
+        }
+    }
 }

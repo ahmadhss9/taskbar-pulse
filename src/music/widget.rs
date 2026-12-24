@@ -6,6 +6,7 @@ use crate::music::{
     taskbar::{self, SNAPSHOT},
     tooltip, volume,
 };
+use crate::taskbar_axis::Axis;
 use std::{
     cell::Cell,
     ptr::{null, null_mut},
@@ -39,7 +40,7 @@ const CONTROLS: [Target; 4] = [
     Target::Volume,
 ];
 
-struct Layout {
+struct HorizontalLayout {
     height: i32,
     divider: i32,
     controls_left: i32,
@@ -50,7 +51,7 @@ struct Layout {
     rail_right: i32,
 }
 
-impl Layout {
+impl HorizontalLayout {
     fn new(width: i32, height: i32, details: bool, unit: i32) -> Self {
         let divider = height + unit;
         let left = if details {
@@ -90,10 +91,118 @@ impl Layout {
             }
         }
     }
+}
 
-    fn fraction(&self, x: i32) -> f64 {
-        let track_width = (self.rail_right - self.rail_left).max(1);
-        f64::from((x - self.rail_left).clamp(0, track_width)) / f64::from(track_width)
+struct VerticalLayout {
+    width: i32,
+    height: i32,
+    unit: i32,
+}
+
+impl VerticalLayout {
+    fn control_end(&self) -> i32 {
+        self.width * 63 / 100
+    }
+
+    fn source_end(&self) -> i32 {
+        self.height / 5
+    }
+
+    fn center(&self, index: usize) -> i32 {
+        self.height * (2 * index as i32 + 3) / 10
+    }
+
+    fn target(&self, point: POINT) -> Target {
+        if point.y < self.source_end() {
+            Target::Source
+        } else if point.x >= self.control_end() {
+            Target::Timeline
+        } else {
+            let index = ((point.y - self.source_end()) * 4
+                / (self.height - self.source_end()).max(1))
+            .clamp(0, 3) as usize;
+            CONTROLS[index]
+        }
+    }
+}
+
+struct Rail {
+    axis: Axis,
+    start: i32,
+    end: i32,
+    cross: i32,
+    scale: i32,
+}
+
+impl Rail {
+    fn fraction(&self, cursor: POINT) -> f64 {
+        let length = (self.end - self.start).max(1);
+        f64::from((self.axis.along(cursor) - self.start).clamp(0, length)) / f64::from(length)
+    }
+}
+
+enum Layout {
+    Horizontal(HorizontalLayout),
+    Vertical(VerticalLayout),
+}
+
+impl Layout {
+    fn new(axis: Axis, width: i32, height: i32, details: bool, unit: i32) -> Self {
+        match axis {
+            Axis::Horizontal => {
+                Self::Horizontal(HorizontalLayout::new(width, height, details, unit))
+            }
+            Axis::Vertical => Self::Vertical(VerticalLayout {
+                width,
+                height,
+                unit,
+            }),
+        }
+    }
+
+    fn target(&self, point: POINT) -> Target {
+        match self {
+            Self::Horizontal(layout) => layout.target(point.x, point.y),
+            Self::Vertical(layout) => layout.target(point),
+        }
+    }
+
+    fn rail(&self) -> Rail {
+        match self {
+            Self::Horizontal(layout) => Rail {
+                axis: Axis::Horizontal,
+                start: layout.rail_left,
+                end: layout.rail_right,
+                cross: layout.rail_y,
+                scale: layout.height,
+            },
+            Self::Vertical(layout) => Rail {
+                axis: Axis::Vertical,
+                start: layout.source_end() + 3 * layout.unit,
+                end: layout.height - 8 * layout.unit,
+                cross: layout.width * 82 / 100,
+                scale: layout.width,
+            },
+        }
+    }
+
+    fn control(&self, index: usize) -> (POINT, i32) {
+        match self {
+            Self::Horizontal(layout) => (
+                POINT {
+                    x: layout.center(index),
+                    y: layout.row,
+                },
+                (layout.controls_right - layout.controls_left) / 4,
+            ),
+            Self::Vertical(layout) => (
+                POINT {
+                    x: layout.control_end() / 2,
+                    y: layout.center(index),
+                },
+                layout.control_end(),
+            ),
+        }
     }
 }
 
@@ -107,16 +216,33 @@ pub fn target(hwnd: HWND, point: POINT) -> Option<Target> {
         return None;
     }
     let details = CONFIG.with_borrow(|c| c.track_details);
-    Some(
-        Layout::new(r.right - r.left, r.bottom - r.top, details, 1)
-            .target(point.x - r.left, point.y - r.top),
-    )
+    let layout = Layout::new(
+        taskbar::axis(),
+        r.right - r.left,
+        r.bottom - r.top,
+        details,
+        1,
+    );
+    Some(layout.target(POINT {
+        x: point.x - r.left,
+        y: point.y - r.top,
+    }))
 }
 
-pub fn seek_fraction(hwnd: HWND, screen_x: i32) -> Option<f64> {
+pub fn seek_fraction(hwnd: HWND, cursor: POINT) -> Option<f64> {
     let r = taskbar::rect(hwnd)?;
     let details = CONFIG.with_borrow(|c| c.track_details);
-    Some(Layout::new(r.right - r.left, r.bottom - r.top, details, 1).fraction(screen_x - r.left))
+    let layout = Layout::new(
+        taskbar::axis(),
+        r.right - r.left,
+        r.bottom - r.top,
+        details,
+        1,
+    );
+    Some(layout.rail().fraction(POINT {
+        x: cursor.x - r.left,
+        y: cursor.y - r.top,
+    }))
 }
 
 pub fn hover(hwnd: HWND, next: Option<Target>) {
@@ -151,7 +277,7 @@ pub fn show_tooltip(hwnd: HWND, point: POINT) {
         return;
     }
     let time_hint = if target == Target::Timeline {
-        seek_fraction(hwnd, point.x)
+        seek_fraction(hwnd, point)
     } else {
         None
     };
@@ -234,10 +360,11 @@ pub fn paint(hwnd: HWND) {
                 borderless,
             )
         });
+        let axis = taskbar::axis();
         let radius = if borderless {
             0
         } else {
-            (r.bottom * 22 / 100).max(4)
+            (r.right.min(r.bottom) * 22 / 100).max(4)
         };
         let preview = taskbar::seek_preview();
         let progress = SNAPSHOT
@@ -256,6 +383,7 @@ pub fn paint(hwnd: HWND) {
                     dc,
                     width,
                     height,
+                    axis,
                     radius * SAMPLES,
                     Palette::new(panel, accent),
                     matte,
@@ -327,6 +455,7 @@ fn draw(
     dc: HDC,
     width: i32,
     height: i32,
+    axis: Axis,
     radius: i32,
     p: Palette,
     matte: Option<u32>,
@@ -359,11 +488,17 @@ fn draw(
                 );
             }
 
-            let layout = Layout::new(width, height, cfg.track_details, unit);
-            let sx = height / 2 + unit / 2;
-            let sy = height / 2;
+            let layout = Layout::new(axis, width, height, cfg.track_details, unit);
+            let (sx, sy, scale) = match &layout {
+                Layout::Horizontal(_) => (height / 2 + unit / 2, height / 2, height),
+                Layout::Vertical(side) => (
+                    width / 2,
+                    side.source_end() / 2,
+                    side.source_end().min(width),
+                ),
+            };
             if status == Some(Target::Source) {
-                let r = height * 35 / 100;
+                let r = scale * 35 / 100;
                 rounded(
                     dc,
                     RECT {
@@ -372,14 +507,14 @@ fn draw(
                         right: sx + r,
                         bottom: sy + r,
                     },
-                    height * 28 / 100,
+                    scale * 28 / 100,
                     rgb(p.hover),
                 );
             }
             if state.selected.is_none() {
-                icons::draw(dc, Glyph::Music, sx, sy, height * 48 / 100, rgb(p.text));
+                icons::draw(dc, Glyph::Music, sx, sy, scale * 48 / 100, rgb(p.text));
             } else if state.icon.0 != 0 {
-                let size = height * 66 / 100;
+                let size = scale * 66 / 100;
                 DrawIconEx(
                     dc,
                     sx - size / 2,
@@ -398,30 +533,32 @@ fn draw(
                     .find(|c| c.is_alphanumeric())
                     .unwrap_or('A');
                 let text = letter.to_uppercase().collect::<String>();
-                let r = height / 4;
+                let r = scale / 4;
                 let bounds = RECT {
                     left: sx - r,
                     top: sy - r,
                     right: sx + r,
                     bottom: sy + r,
                 };
-                rounded(dc, bounds, height * 21 / 100, rgb(p.hover));
+                rounded(dc, bounds, scale * 21 / 100, rgb(p.hover));
                 label(
                     dc,
                     &text,
                     rgb(p.text),
-                    height * 33 / 100,
+                    scale * 33 / 100,
                     FW_SEMIBOLD,
                     DT_CENTER,
                     bounds,
                 );
             }
-            if matte.is_none() {
+            if let Layout::Horizontal(horizontal) = &layout
+                && matte.is_none()
+            {
                 fill(
                     dc,
                     RECT {
-                        left: layout.divider,
-                        right: layout.divider + unit,
+                        left: horizontal.divider,
+                        right: horizontal.divider + unit,
                         top: height * 26 / 100,
                         bottom: height * 74 / 100,
                     },
@@ -429,9 +566,12 @@ fn draw(
                 );
             }
 
-            let y = layout.row;
             for (index, &target) in CONTROLS.iter().enumerate() {
-                let x = layout.center(index);
+                let (POINT { x, y }, slot) = layout.control(index);
+                let scale = match &layout {
+                    Layout::Horizontal(_) => scale,
+                    Layout::Vertical(side) => (side.source_end() * 3 / 2).min(width),
+                };
                 let enabled = match target {
                     Target::Transport(action) => state.enabled(action),
                     _ => true,
@@ -450,18 +590,17 @@ fn draw(
                         dc,
                         x,
                         y,
-                        height * if primary { 26 } else { 23 } / 100,
+                        scale * if primary { 26 } else { 23 } / 100,
                         rgb(fill),
                     );
                 }
                 let ink = rgb(if enabled { p.text } else { p.disabled });
                 let icon_size = if target == Target::Volume {
                     // At compact scales, reserve a little extra space for distinct wave strokes.
-                    let slot = (layout.controls_right - layout.controls_left) / 4;
-                    let compact_size = (height * 54 / 100).min(22 * unit).min(slot - 2 * unit);
-                    (height * 39 / 100).max(compact_size)
+                    let compact_size = (scale * 54 / 100).min(22 * unit).min(slot - 2 * unit);
+                    (scale * 39 / 100).max(compact_size)
                 } else {
-                    height * if primary { 41 } else { 39 } / 100
+                    scale * if primary { 41 } else { 39 } / 100
                 };
                 let glyph = match target {
                     Target::Transport(Control::Previous) => Glyph::Previous,
@@ -470,8 +609,8 @@ fn draw(
                     Target::Transport(Control::PlayPause) => Glyph::Play,
                     Target::Volume => {
                         if let Some(level) = volume {
-                            let half = (layout.controls_right - layout.controls_left) / 8;
-                            let size = (height * 29 / 100)
+                            let half = slot / 2;
+                            let size = (scale * 29 / 100)
                                 .min(half * 5 / 4)
                                 .clamp(4 * unit, 20 * unit);
                             label(
@@ -500,9 +639,11 @@ fn draw(
             let time = state.timeline.as_ref();
             let seekable = time.is_some_and(|time| time.seekable());
             let active = seekable && (scrubbing || status == Some(Target::Timeline));
-            timeline(dc, &layout, &p, progress, seekable, active, unit);
+            timeline(dc, &layout.rail(), &p, progress, seekable, active, unit);
 
-            if cfg.track_details {
+            if let Layout::Horizontal(layout) = &layout
+                && cfg.track_details
+            {
                 let left = layout.divider + (height / 5).max(5 * unit);
                 let right = layout.controls_left - 4 * unit;
                 if right > left + 8 * unit {
@@ -561,55 +702,38 @@ fn draw(
 
 unsafe fn timeline(
     dc: HDC,
-    layout: &Layout,
+    rail: &Rail,
     p: &Palette,
     fraction: Option<f64>,
     seekable: bool,
     active: bool,
     unit: i32,
 ) {
-    let left = layout.rail_left;
-    let right = layout.rail_right;
-    let y = layout.rail_y;
-    let thickness = (layout.height / 19).max(unit) + i32::from(active) * unit;
-    let top = y - thickness / 2;
-    let bottom = top + thickness;
+    let thickness = (rail.scale / 19).max(unit) + i32::from(active) * unit;
+    let cross = rail.cross - thickness / 2;
+    let track = |end| {
+        rail.axis
+            .rect(rail.start, cross, end - rail.start, thickness)
+    };
     let base = if fraction.is_some() {
         p.track
     } else {
         mix(p.track, p.panel, 35)
     };
+
     unsafe {
-        rounded(
-            dc,
-            RECT {
-                left,
-                top,
-                right,
-                bottom,
-            },
-            thickness,
-            rgb(base),
-        );
+        rounded(dc, track(rail.end), thickness, rgb(base));
         if let Some(fraction) = fraction {
-            let x = left + (f64::from(right - left) * fraction).round() as i32;
+            let position =
+                rail.start + (f64::from(rail.end - rail.start) * fraction).round() as i32;
             let color = rgb(if seekable { p.accent } else { p.quiet });
-            if x > left {
-                rounded(
-                    dc,
-                    RECT {
-                        left,
-                        top,
-                        right: x,
-                        bottom,
-                    },
-                    thickness,
-                    color,
-                );
+            if position > rail.start {
+                rounded(dc, track(position), thickness, color);
             }
             if seekable {
-                let radius = (layout.height / 14).max(2 * unit) + i32::from(active) * unit;
-                circle(dc, x, y, radius, color);
+                let radius = (rail.scale / 14).max(2 * unit) + i32::from(active) * unit;
+                let point = rail.axis.point(position, rail.cross);
+                circle(dc, point.x, point.y, radius, color);
             }
         }
     }
@@ -698,5 +822,47 @@ unsafe fn label(
         );
         SelectObject(dc, old);
         DeleteObject(font);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn side_timeline_seeks_downward_without_stealing_transport_targets() {
+        let layout = Layout::new(Axis::Vertical, 40, 200, false, 1);
+        assert!(layout.target(POINT { x: 30, y: 20 }) == Target::Source);
+        for (row, target) in CONTROLS.iter().enumerate() {
+            let (center, _) = layout.control(row);
+            assert!(layout.target(center) == *target);
+            assert!(layout.target(POINT { x: 33, y: center.y }) == Target::Timeline);
+        }
+        let rail = layout.rail();
+        assert_eq!(rail.fraction(POINT { x: 33, y: 0 }), 0.0);
+        assert_eq!(rail.fraction(POINT { x: 33, y: 200 }), 1.0);
+        let middle = rail.fraction(POINT { x: 33, y: 118 });
+        assert!((middle - 0.5).abs() < 0.01);
+        assert_eq!(middle, rail.fraction(POINT { x: 29, y: 118 }));
+    }
+
+    #[test]
+    fn horizontal_timeline_still_seeks_left_to_right() {
+        let layout = Layout::new(Axis::Horizontal, 196, 40, false, 1);
+        let rail = layout.rail();
+        assert!(
+            layout.target(POINT {
+                x: rail.start,
+                y: rail.cross
+            }) == Target::Timeline
+        );
+        assert_eq!(
+            rail.fraction(POINT {
+                x: rail.start,
+                y: 39
+            }),
+            0.0
+        );
+        assert_eq!(rail.fraction(POINT { x: rail.end, y: 15 }), 1.0);
     }
 }

@@ -3,6 +3,7 @@ use crate::music::{
     media::{self, Request, Snapshot},
     settings, tooltip, volume, widget,
 };
+use crate::taskbar_axis::Axis;
 use std::{
     cell::{Cell, RefCell},
     ptr::{null, null_mut},
@@ -36,14 +37,6 @@ const FIRST_THEME_COMMAND: usize = 10;
 const GC_ZOOM: u32 = 1;
 
 #[derive(Clone, Copy)]
-struct Area {
-    bar: HWND,
-    top: i32,
-    width: i32,
-    height: i32,
-}
-
-#[derive(Clone, Copy)]
 struct Backdrop {
     bar: HWND,
     rect: RECT,
@@ -53,7 +46,7 @@ struct Backdrop {
 #[derive(Clone, Copy)]
 struct Press {
     start: POINT,
-    grab: i32,
+    grab: POINT,
     target: Option<widget::Target>,
     moved: bool,
     seek: Option<Seek>,
@@ -67,6 +60,7 @@ struct Seek {
 }
 
 thread_local! {
+    static AXIS: Cell<Axis> = const { Cell::new(Axis::Horizontal) };
     static WIDGET: Cell<HWND> = const { Cell::new(null_mut()) };
     static CONTROLLER: Cell<HWND> = const { Cell::new(null_mut()) };
     static SHELL_CREATED: Cell<u32> = const { Cell::new(0) };
@@ -128,6 +122,10 @@ pub fn close() {
     if !hwnd.is_null() {
         unsafe { DestroyWindow(hwnd) };
     }
+}
+
+pub fn axis() -> Axis {
+    AXIS.get()
 }
 
 pub fn dragging() -> bool {
@@ -269,11 +267,11 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     };
                     let target = widget::target(hwnd, cursor);
                     let seek = (target == Some(widget::Target::Timeline))
-                        .then(|| begin_seek(hwnd, cursor.x))
+                        .then(|| begin_seek(hwnd, cursor))
                         .flatten();
                     PRESS.set(Some(Press {
                         start: cursor,
-                        grab: local.x,
+                        grab: local,
                         target,
                         moved: false,
                         seek,
@@ -289,15 +287,19 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     if let Some(mut press) = PRESS.get() {
                         if press.target == Some(widget::Target::Timeline) {
                             if let (Some(seek), Some(fraction)) =
-                                (press.seek.as_mut(), widget::seek_fraction(hwnd, cursor.x))
+                                (press.seek.as_mut(), widget::seek_fraction(hwnd, cursor))
                             {
                                 seek.fraction = fraction;
                                 PRESS.set(Some(press));
                                 repaint();
                             }
                         } else {
-                            press.moved |=
-                                (press.start.x - cursor.x).abs() >= GetSystemMetrics(SM_CXDRAG);
+                            let drag_threshold = match axis() {
+                                Axis::Horizontal => GetSystemMetrics(SM_CXDRAG),
+                                Axis::Vertical => GetSystemMetrics(SM_CYDRAG),
+                            };
+                            press.moved |= (axis().along(press.start) - axis().along(cursor)).abs()
+                                >= drag_threshold;
                             PRESS.set(Some(press));
                             if press.moved {
                                 crate::net::taskbar::drag_group(
@@ -322,7 +324,7 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 ReleaseCapture();
                 if let (Some(press), Some(cursor)) = (press, cursor()) {
                     if let Some(seek) = press.seek {
-                        if let Some(fraction) = widget::seek_fraction(hwnd, cursor.x) {
+                        if let Some(fraction) = widget::seek_fraction(hwnd, cursor) {
                             send(Request::Seek(seek.key, seek.revision, fraction));
                         }
                         repaint();
@@ -389,8 +391,8 @@ fn message_point(value: LPARAM) -> POINT {
     }
 }
 
-fn begin_seek(hwnd: HWND, x: i32) -> Option<Seek> {
-    let fraction = widget::seek_fraction(hwnd, x)?;
+fn begin_seek(hwnd: HWND, cursor: POINT) -> Option<Seek> {
+    let fraction = widget::seek_fraction(hwnd, cursor)?;
     SNAPSHOT.with_borrow(|state| {
         if !state.timeline.as_ref()?.seekable() {
             return None;
@@ -611,21 +613,24 @@ unsafe fn show_menu(menu: HMENU, widget: HWND, anchored: bool) -> i32 {
     }
 }
 
-pub fn group_size(dpi: i32, bar_height: i32, visible: i32) -> Option<(i32, i32)> {
+pub fn group_size(axis: Axis, dpi: i32, cross_size: i32, visible: i32) -> Option<(i32, i32)> {
     if !SNAPSHOT.with_borrow(|state| state.playing) {
         return None;
     }
     let scale = |value: i32| (value * dpi + 48) / 96;
     let (width, percent) = CONFIG.with_borrow(|c| (i32::from(c.width), i32::from(c.scale)));
-    let width = scale(width) * percent / 100;
-    let height = (scale(widget::HEIGHT) * percent / 100).min(bar_height - scale(6));
-    (height >= scale(15) && visible >= height).then_some((width, height))
+    let thickness = (scale(widget::HEIGHT) * percent / 100).min(cross_size - scale(6));
+    let (length, minimum) = match axis {
+        Axis::Horizontal => (scale(width) * percent / 100, scale(15)),
+        Axis::Vertical => ((thickness * 4).max(scale(95)), scale(20)),
+    };
+    (thickness >= minimum && visible >= thickness).then_some((length, thickness))
 }
 
-pub fn place_in_group(placement: Option<(HWND, RECT)>) {
+pub fn place_in_group(placement: Option<(HWND, RECT, Axis)>) {
     unsafe {
         let mut hwnd = WIDGET.get();
-        let Some((bar, bounds)) = placement else {
+        let Some((bar, bounds, axis)) = placement else {
             if !hwnd.is_null() && IsWindowVisible(hwnd) != 0 {
                 widget::hover(hwnd, None);
                 tooltip::hide(hwnd);
@@ -633,12 +638,8 @@ pub fn place_in_group(placement: Option<(HWND, RECT)>) {
             }
             return;
         };
-        let area = Area {
-            bar,
-            top: bounds.top,
-            width: bounds.right - bounds.left,
-            height: bounds.bottom - bounds.top,
-        };
+        let width = bounds.right - bounds.left;
+        let height = bounds.bottom - bounds.top;
         if hwnd.is_null() || IsWindow(hwnd) == 0 || GetWindow(hwnd, GW_OWNER) != bar {
             if !hwnd.is_null() {
                 DestroyWindow(hwnd);
@@ -650,9 +651,9 @@ pub fn place_in_group(placement: Option<(HWND, RECT)>) {
                 WS_POPUP,
                 0,
                 0,
-                area.width,
-                area.height,
-                area.bar,
+                width,
+                height,
+                bar,
                 null_mut(),
                 GetModuleHandleW(null()),
                 null(),
@@ -662,7 +663,12 @@ pub fn place_in_group(placement: Option<(HWND, RECT)>) {
             }
             WIDGET.set(hwnd);
         }
-        place(hwnd, area, bounds.left);
+        let changed_axis = AXIS.replace(axis) != axis;
+        if changed_axis {
+            widget::hover(hwnd, None);
+            tooltip::hide(hwnd);
+        }
+        place(hwnd, bar, bounds, axis, changed_axis);
     }
 }
 
@@ -670,10 +676,10 @@ pub fn background_color() -> Option<u32> {
     BACKDROP.get().and_then(|backdrop| backdrop.rgb)
 }
 
-fn update_backdrop(area: Area, x: i32) {
-    let Some(bounds) = rect(area.bar) else { return };
+fn update_backdrop(bar: HWND, widget_bounds: RECT, axis: Axis) {
+    let Some(bounds) = rect(bar) else { return };
     if BACKDROP.get().is_some_and(|old| {
-        old.bar == area.bar
+        old.bar == bar
             && old.rect.left == bounds.left
             && old.rect.right == bounds.right
             && old.rect.top == bounds.top
@@ -683,27 +689,27 @@ fn update_backdrop(area: Area, x: i32) {
     }
     let mut colors = [0u32; 12];
     let mut count = 0;
-    let height = bounds.bottom - bounds.top;
+    let (start, end) = axis.span(bounds);
+    let (widget_start, widget_end) = axis.span(widget_bounds);
+    let (cross_start, cross_end) = axis.across(bounds);
+    let thickness = cross_end - cross_start;
     unsafe {
         let screen = GetDC(null_mut());
         if !screen.is_null() {
-            let offsets = [height / 5, height * 2 / 5, height * 3 / 4];
+            let offsets = [thickness / 5, thickness * 2 / 5, thickness * 3 / 4];
             for offset in offsets {
-                for sample_x in [
-                    x - offset,
-                    x - height - offset,
-                    x + area.width + offset,
-                    x + area.width + height + offset,
+                for sample in [
+                    widget_start - offset,
+                    widget_start - thickness - offset,
+                    widget_end + offset,
+                    widget_end + thickness + offset,
                 ] {
-                    let point = POINT {
-                        x: sample_x,
-                        y: bounds.top + height / 6,
-                    };
-                    if point.x <= bounds.left || point.x >= bounds.right {
+                    if sample <= start || sample >= end {
                         continue;
                     }
+                    let point = axis.point(sample, cross_start + thickness / 6);
                     let hit = WindowFromPoint(point);
-                    if hit != area.bar && GetAncestor(hit, GA_ROOT) != area.bar {
+                    if hit != bar && GetAncestor(hit, GA_ROOT) != bar {
                         continue;
                     }
                     let bgr = GetPixel(screen, point.x, point.y);
@@ -725,33 +731,39 @@ fn update_backdrop(area: Area, x: i32) {
         None
     };
     BACKDROP.set(Some(Backdrop {
-        bar: area.bar,
+        bar,
         rect: bounds,
         rgb,
     }));
     repaint();
 }
 
-fn place(hwnd: HWND, area: Area, x: i32) {
-    update_backdrop(area, x);
+fn place(hwnd: HWND, bar: HWND, bounds: RECT, axis: Axis, changed_axis: bool) {
+    update_backdrop(bar, bounds, axis);
+    let width = bounds.right - bounds.left;
+    let height = bounds.bottom - bounds.top;
     unsafe {
         let existing = rect(hwnd);
-        let same_size = existing
-            .is_some_and(|r| r.right - r.left == area.width && r.bottom - r.top == area.height);
+        let same_size =
+            existing.is_some_and(|r| r.right - r.left == width && r.bottom - r.top == height);
         let shown = IsWindowVisible(hwnd) != 0;
-        if shown && same_size && existing.is_some_and(|r| r.left == x && r.top == area.top) {
+        if !changed_axis
+            && shown
+            && same_size
+            && existing.is_some_and(|r| r.left == bounds.left && r.top == bounds.top)
+        {
             return;
         }
         SetWindowPos(
             hwnd,
             HWND_TOP,
-            x,
-            area.top,
-            area.width,
-            area.height,
+            bounds.left,
+            bounds.top,
+            width,
+            height,
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
-        if !shown || !same_size {
+        if !shown || !same_size || changed_axis {
             InvalidateRect(hwnd, null(), 0);
         }
     }
@@ -765,4 +777,12 @@ pub fn rect(hwnd: HWND) -> Option<RECT> {
 fn cursor() -> Option<POINT> {
     let mut p = POINT::default();
     (unsafe { GetCursorPos(&mut p) } != 0).then_some(p)
+}
+
+#[cfg(test)]
+pub fn test_visible_widget() -> Option<RECT> {
+    let hwnd = WIDGET.get();
+    (unsafe { IsWindowVisible(hwnd) } != 0)
+        .then(|| rect(hwnd))
+        .flatten()
 }
